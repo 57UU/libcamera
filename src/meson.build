@@ -72,7 +72,12 @@ if (pipelines.contains('virtual') or get_option('android').allowed()) and \
                                     include_directories : libyuv_include)
 endif
 
-# libcamera must be built first as a dependency to the other components.
+# Algorithms shared by the simple IPA, still pipeline and diagnostics.
+if get_option('sirius')
+    config_h.set('HAVE_SIRIUS', 1)
+    subdir('ipa/simple/sirius')
+endif
+
 subdir('libcamera')
 
 subdir('android')

@@ -1,0 +1,62 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+// Each invocation processes one group of four RAW10 pixels. Four lanes
+// cooperate to store exactly five aligned words, with no overlapping writes.
+layout(local_size_x=64) in;
+layout(push_constant) uniform Geometry { uint width, height, stride, limit, rotate; };
+layout(std430,binding=0) readonly buffer A { uint a[]; };
+layout(std430,binding=1) readonly buffer B { uint b[]; };
+layout(std430,binding=2) readonly buffer C { uint c[]; };
+layout(std430,binding=3) writeonly buffer Raw { uint raw[]; };
+layout(std430,binding=6) readonly buffer Tables { uint lut[]; };
+shared uvec2 packedWords[64];
+
+uvec4 unpackGroup(uint first, uint last, uint shift)
+{
+	uint hi = (first >> shift) | (shift == 0 ? 0u : last << (32u - shift));
+	uint lo = last >> shift;
+	return (((uvec4(hi) >> uvec4(0,8,16,24)) & 255u) << 2) |
+	       ((uvec4(lo) >> uvec4(0,2,4,6)) & 3u);
+}
+
+void main()
+{
+	uint group = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+	uint lane = gl_LocalInvocationID.x;
+	uint x = group * 4, shift = (group & 3u) * 8;
+	uint index = y * stride + group * 5 / 4;
+	if (x < width) {
+		uvec4 v0 = unpackGroup(a[index], a[index+1], shift);
+		uvec4 v1 = unpackGroup(b[index], b[index+1], shift);
+		uvec4 v2 = unpackGroup(c[index], c[index+1], shift);
+		ivec4 delta = max(abs(ivec4(v0) - ivec4(v1)), abs(ivec4(v2) - ivec4(v1)));
+		uvec4 v = mix(v1, (v0 + v1 + v2 + 1u) / 3u, lessThanEqual(delta, ivec4(limit)));
+		uint high = 0, low = 0;
+		for (uint j = 0; j < 4; ++j) {
+			uint fx = lut[5120 + x + j];
+			uint ix = min(15u, fx >> 10);
+			fx -= ix << 10;
+			uint m = 5120 + width + 34 * y + 17 * (j & 1u) + ix;
+			uint gain = (lut[m] * (1024 - fx) + lut[m+1] * fx + 512) >> 10;
+			uint linear = lut[((y & 1u) * 2 + (j & 1u)) * 1024 + v[j]];
+			uint value = min((linear * gain + 8192) >> 14, 1023u);
+			high |= (value >> 2) << (8 * j);
+			low |= (value & 3u) << (2 * j);
+		}
+		packedWords[lane] = uvec2(high, low);
+	}
+	barrier();
+	if (x >= width)
+		return;
+	uvec2 cur = packedWords[lane];
+	uint word = cur.x << shift;
+	if (shift != 0) {
+		uvec2 prev = packedWords[lane-1];
+		word |= prev.y << (shift - 8);
+		if (shift > 8)
+			word |= prev.x >> (40 - shift);
+	}
+	raw[index] = word;
+	if (shift == 24)
+		raw[index+1] = (cur.x >> 8) | (cur.y << 24);
+}

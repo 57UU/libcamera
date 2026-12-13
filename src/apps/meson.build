@@ -30,3 +30,7 @@ summary({
         },
         section : 'Applications',
         bool_yn : true)
+
+if get_option('sirius')
+    subdir('sirius-isp')
+endif

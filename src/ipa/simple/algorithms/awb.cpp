@@ -28,6 +28,13 @@ int Awb::configure(IPAContext &context,
 {
 	auto &gains = context.activeState.awb.gains;
 	gains = { { 1.0, 1.0, 1.0 } };
+#ifdef HAVE_SIRIUS
+	if (context.profile) {
+		const auto &white = context.profile->initial;
+		gains = { { float(white.red), 1.0f, float(white.blue) } };
+		context.activeState.awb.temperatureK = white.kelvin;
+	}
+#endif
 
 	return 0;
 }
@@ -82,6 +89,24 @@ void Awb::process(IPAContext &context,
 	 * integer underflow.
 	 */
 	const RGB<uint64_t> sum = stats->sum_.max(offset + minValid) - offset;
+
+#ifdef HAVE_SIRIUS
+	if (context.profile && nPixels) {
+		/* Preview has one global colour sample, still capture uses 256 tiles. */
+		double scale = 4.0 / nPixels;
+		std::array tiles{ ::sirius::Patch{ scale * sum.r(), scale * sum.g(), scale * sum.b() } };
+		size_t matches;
+		auto wb = ::sirius::estimateWhite(*context.profile, tiles, matches);
+		auto &awb = context.activeState.awb;
+		if (matches) {
+			awb.gains.r() += (wb.red - awb.gains.r()) * 0.125;
+			awb.gains.b() += (wb.blue - awb.gains.b()) * 0.125;
+			awb.temperatureK = (awb.temperatureK * 7 + wb.kelvin) / 8;
+		}
+		metadata.set(controls::ColourTemperature, awb.temperatureK);
+		return;
+	}
+#endif
 
 	/*
 	 * Calculate red and blue gains for AWB.

@@ -15,7 +15,7 @@ soft_simple_sources += soft_simple_ipa_algorithms
 mod = shared_module(ipa_name, soft_simple_sources,
                     name_prefix : '',
                     include_directories : [ipa_includes],
-                    dependencies : [libcamera_private, libipa_dep],
+                    dependencies : [libcamera_private, libipa_dep] + (get_option('sirius') ? [sirius_ipa_dep] : []),
                     install : true,
                     install_dir : ipa_install_dir)
 

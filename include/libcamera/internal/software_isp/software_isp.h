@@ -12,6 +12,7 @@
 #include <initializer_list>
 #include <map>
 #include <memory>
+#include <span>
 #include <stdint.h>
 #include <string>
 #include <tuple>
@@ -81,6 +82,13 @@ public:
 			 const std::map<const Stream *, FrameBuffer *> &outputs);
 
 	void process(uint32_t frame, FrameBuffer *input, FrameBuffer *output);
+
+#ifdef HAVE_SIRIUS
+	/* Set only with the ISP stopped. The borrowed input span is valid
+	 * on the ISP thread for the duration of this callback only. */
+	using InputObserver = std::function<void(uint32_t, uint64_t, std::span<const uint8_t>)>;
+	void setInputObserver(InputObserver observer);
+#endif
 
 	Signal<FrameBuffer *> inputBufferReady;
 	Signal<FrameBuffer *> outputBufferReady;

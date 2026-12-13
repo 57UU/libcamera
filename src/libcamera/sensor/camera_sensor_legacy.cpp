@@ -16,6 +16,8 @@
 #include <string>
 #include <vector>
 
+#include <linux/media-bus-format.h>
+
 #include <libcamera/base/class.h>
 #include <libcamera/base/log.h>
 #include <libcamera/base/utils.h>
@@ -215,7 +217,15 @@ int CameraSensorLegacy::init()
 		ctrls.set(V4L2_CID_HFLIP, 0);
 	if (subdev_->controls().find(V4L2_CID_VFLIP) != subdev_->controls().end())
 		ctrls.set(V4L2_CID_VFLIP, 0);
-	subdev_->setControls(&ctrls);
+#ifdef HAVE_SIRIUS
+	/* IMX363 reports the active flip-dependent code even for ENUM and
+	 * TRY. Its only native code is RGGB10, so enumeration can leave the
+	 * live controls alone while another client owns the sensor.
+	 */
+	const bool imx363 = subdev_->model() == "imx363";
+	if (!imx363)
+#endif
+		subdev_->setControls(&ctrls);
 
 	/* Enumerate, sort and cache media bus codes and sizes. */
 	formats_ = subdev_->formats(pad_);
@@ -224,6 +234,13 @@ int CameraSensorLegacy::init()
 		return -EINVAL;
 	}
 
+#ifdef HAVE_SIRIUS
+	if (imx363 && formats_.size() == 1) {
+		auto format = formats_.extract(formats_.begin());
+		format.key() = MEDIA_BUS_FMT_SRGGB10_1X10;
+		formats_.insert(std::move(format));
+	}
+#endif
 	mbusCodes_ = utils::map_keys(formats_);
 	std::sort(mbusCodes_.begin(), mbusCodes_.end());
 

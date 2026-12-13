@@ -74,8 +74,8 @@ protected:
 private:
 	void updateExposure(double exposureMSV);
 
-	DebayerParams *params_;
-	SwIspStats *stats_;
+	DebayerParams *params_ = nullptr;
+	SwIspStats *stats_ = nullptr;
 	std::unique_ptr<CameraSensorHelper> camHelper_;
 	ControlInfoMap sensorInfoMap_;
 
@@ -131,14 +131,26 @@ int IPASoftSimple::init(const IPASettings &settings,
 		return -EINVAL;
 	}
 
+#ifdef HAVE_SIRIUS
+	/* Keep explicit user tuning files independent of the factory profile.
+	 * At preview time use the generic module values without opening NVMEM.
+	 */
+	if ((*data)["sirius"].get<uint32_t>(0) == 1) {
+		try {
+			context_.profile.emplace(::sirius::Profile::camera(settings.sensorModel,
+								      ::sirius::Vendor, {}));
+			LOG(IPASoft, Info) << "Sirius factory AE/AWB/CCM " << context_.profile->name;
+		} catch (const std::exception &e) {
+			LOG(IPASoft, Warning) << "Using YAML only: " << e.what();
+		}
+	}
+#endif
+
 	int ret = createAlgorithms(context_, (*data)["algorithms"]);
 	if (ret)
 		return ret;
 
 	*ccmEnabled = context_.ccmEnabled;
-
-	params_ = nullptr;
-	stats_ = nullptr;
 
 	if (!fdStats.isValid()) {
 		LOG(IPASoft, Error) << "Invalid Statistics handle";
@@ -213,6 +225,10 @@ int IPASoftSimple::configure(const IPAConfigInfo &configInfo)
 
 	context_.configuration.agc.lineDuration =
 		context_.sensorInfo.minLineLength * 1.0s / context_.sensorInfo.pixelRate;
+#ifdef HAVE_SIRIUS
+	if (context_.profile && configInfo.lineDurationNs)
+		context_.configuration.agc.lineDuration = configInfo.lineDurationNs * 1.0ns;
+#endif
 	context_.configuration.agc.exposureMin = exposureInfo.min().get<int32_t>();
 	context_.configuration.agc.exposureMax = exposureInfo.max().get<int32_t>();
 	if (!context_.configuration.agc.exposureMin) {

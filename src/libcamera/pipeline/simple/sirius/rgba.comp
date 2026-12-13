@@ -1,0 +1,47 @@
+// SPDX-License-Identifier: GPL-2.0-only
+#version 450
+// Four luma samples share one UV pair. Match the CPU Q10 rounding,
+// gamma and chroma subsampling exactly, including the final rotation.
+layout(local_size_x=16,local_size_y=8) in;
+layout(push_constant) uniform Geometry { uint width, height, stride, limit, rotate; };
+layout(std430,binding=4) readonly buffer P010 { uint image[]; };
+layout(std430,binding=5) writeonly buffer RGBA { uint rgba[]; };
+layout(std430,binding=6) readonly buffer Tables { uint lut[]; };
+
+ivec2 pair10(uint v)
+{
+	return ivec2((v >> 6) & 1023u, v >> 22);
+}
+
+ivec3 offsets(ivec2 uv)
+{
+	return (ivec3(1436 * uv.y, -352 * uv.x - 731 * uv.y, 1815 * uv.x) + 512) >> 10;
+}
+
+void main()
+{
+	uint x = gl_GlobalInvocationID.x, y = gl_GlobalInvocationID.y;
+	if (x >= width/2 || y >= height/2)
+		return;
+	uint base = y * width + x;
+	ivec4 luma = ivec4(pair10(image[base]), pair10(image[base+width/2]));
+	ivec2 uv = pair10(image[width*height/2+y*(width/2)+x]) - 512;
+	ivec3 off = offsets(uv);
+	ivec3 total = ivec3(0);
+	for (int i = 0; i < 4; ++i) {
+		ivec3 ix = 4096 + clamp(luma[i] + off, 0, 1023);
+		ivec3 rgb = ivec3(lut[ix.r], lut[ix.g], lut[ix.b]);
+		total += rgb;
+		luma[i] = (306 * rgb.r + 601 * rgb.g + 117 * rgb.b + 512) >> 10;
+	}
+	uv = ivec2(-173 * total.r - 339 * total.g + 512 * total.b,
+		    512 * total.r - 429 * total.g - 83 * total.b);
+	off = offsets(clamp((uv + 2048) >> 12, -512, 511));
+	for (uint j = 0; j < 4; ++j) {
+		uvec3 rgb = uvec3(clamp(luma[j] + off, 0, 1023) >> 2);
+		uint idx = 2 * base + (j / 2) * width + (j & 1u);
+		if (rotate != 0)
+			idx = width * height - 1 - idx;
+		rgba[idx] = rgb.r | (rgb.g << 8) | (rgb.b << 16) | 0xff000000u;
+	}
+}

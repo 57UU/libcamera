@@ -131,3 +131,8 @@ option('v4l2',
         value : 'auto',
         description : 'Compile the V4L2 compatibility layer',
         deprecated : {'true': 'enabled', 'false': 'disabled'})
+
+option('sirius',
+       type : 'boolean',
+       value : false,
+       description : 'Build Xiaomi Sirius native capture, tuning and BPS tools')

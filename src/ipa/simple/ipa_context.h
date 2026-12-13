@@ -20,6 +20,10 @@
 
 #include "core_ipa_interface.h"
 
+#ifdef HAVE_SIRIUS
+#include "meter.h"
+#endif
+
 namespace libcamera {
 
 namespace ipa::soft {
@@ -93,6 +97,9 @@ struct IPAContext {
 	FCQueue<IPAFrameContext> frameContexts;
 	ControlInfoMap::Map ctrlMap;
 	bool ccmEnabled = false;
+#ifdef HAVE_SIRIUS
+	std::optional<::sirius::Profile> profile;
+#endif
 };
 
 } /* namespace ipa::soft */

@@ -61,6 +61,8 @@ formats:
   - XVUY8888:
       fourcc: DRM_FORMAT_XVUY8888
 
+  - P010:
+      fourcc: DRM_FORMAT_P010
   - NV12:
       fourcc: DRM_FORMAT_NV12
   - NV21:

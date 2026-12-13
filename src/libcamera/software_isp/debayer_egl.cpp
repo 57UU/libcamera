@@ -542,6 +542,11 @@ void DebayerEGL::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 		goto error;
 	}
 
+#ifdef HAVE_SIRIUS
+	if (inputObserver)
+		inputObserver(frame, metadata.timestamp, { in.planes()[0].data(), in.planes()[0].size() });
+#endif
+
 	if (debayerGPU(in, output->planes()[0].fd.get(), params)) {
 		LOG(Debayer, Error) << "debayerGPU failed";
 		goto error;

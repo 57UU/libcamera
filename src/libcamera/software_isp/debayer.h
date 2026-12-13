@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <functional>
+#include <span>
 #include <stdint.h>
 
 #include <libcamera/base/log.h>
@@ -57,6 +59,9 @@ public:
 
 	unsigned int frameSize() { return outputConfig_.frameSize; }
 
+#ifdef HAVE_SIRIUS
+	std::function<void(uint32_t, uint64_t, std::span<const uint8_t>)> inputObserver;
+#endif
 	Signal<FrameBuffer *> inputBufferReady;
 	Signal<FrameBuffer *> outputBufferReady;
 

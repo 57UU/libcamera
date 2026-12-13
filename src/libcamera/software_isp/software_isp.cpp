@@ -412,6 +412,14 @@ void SoftwareIsp::process(uint32_t frame, FrameBuffer *input, FrameBuffer *outpu
 			       ConnectionTypeQueued, frame, input, output, debayerParams_);
 }
 
+#ifdef HAVE_SIRIUS
+void SoftwareIsp::setInputObserver(InputObserver observer)
+{
+	ASSERT(!ispWorkerThread_.isRunning());
+	debayer_->inputObserver = std::move(observer);
+}
+#endif
+
 void SoftwareIsp::saveIspParams()
 {
 	debayerParams_ = *sharedParams_;

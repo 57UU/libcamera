@@ -542,6 +542,25 @@ public:
 };
 REGISTER_CAMERA_SENSOR_HELPER("imx214", CameraSensorHelperImx214)
 
+#ifdef HAVE_SIRIUS
+/* IMX363 and IMX214 use the same 9-bit reciprocal gain code and RAW10 black. */
+using CameraSensorHelperImx363 = CameraSensorHelperImx214;
+REGISTER_CAMERA_SENSOR_HELPER("imx363", CameraSensorHelperImx363)
+
+class CameraSensorHelperS5k5e8yx : public CameraSensorHelper
+{
+public:
+	CameraSensorHelperS5k5e8yx()
+	{
+		blackLevel_ = 4096;
+		gain_ = AnalogueGainLinear{ 1, 0, 0, 32 };
+	}
+};
+REGISTER_CAMERA_SENSOR_HELPER("s5k5e8yx", CameraSensorHelperS5k5e8yx)
+using CameraSensorHelperS5k2t7sp = CameraSensorHelperS5k5e8yx;
+REGISTER_CAMERA_SENSOR_HELPER("s5k2t7sp", CameraSensorHelperS5k2t7sp)
+#endif
+
 class CameraSensorHelperImx219 : public CameraSensorHelper
 {
 public:

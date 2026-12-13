@@ -8,6 +8,7 @@
 #include "agc.h"
 
 #include <stdint.h>
+#include <numeric>
 
 #include <libcamera/base/log.h>
 
@@ -129,6 +130,37 @@ void Agc::process(IPAContext &context,
 		frameContext.sensor.gain = context.activeState.agc.again;
 		return;
 	}
+
+#ifdef HAVE_SIRIUS
+	if (context.profile) {
+		const auto &hist = stats->yHistogram;
+		uint64_t pixels = std::accumulate(hist.begin(), hist.end(), uint64_t{ 0 });
+		if (!pixels)
+			return;
+		/* SoftISP accumulates 8-bit samples. Chromatix targets are RAW10. */
+		double luma = 4 * std::max(0.0, double(stats->sum_.g()) / pixels - context.activeState.blc.level);
+		const auto &cfg = context.configuration.agc;
+		const auto &profile = *context.profile;
+		double line = cfg.lineDuration.get<std::nano>();
+		double sensitivity = frameContext.sensor.exposure * line * frameContext.sensor.gain;
+		double target = profile.target(profile.index(sensitivity));
+		double factor = ::sirius::gainFactor(target, luma, double(hist.back()) / pixels);
+		/* Damp the response to delayed stats and avoid hunting near target. */
+		if (factor < 0.90 || factor > 1.10) {
+			factor = std::clamp(1 + (factor - 1) / 3, 0.75, 1.33);
+			auto next = ::sirius::splitExposure(profile, sensitivity * factor, line,
+							    cfg.exposureMin, cfg.exposureMax);
+			frameContext.sensor.exposure = next.lines;
+			frameContext.sensor.gain = std::clamp(next.gain, cfg.againMin, cfg.againMax);
+		}
+		context.activeState.agc.exposure = frameContext.sensor.exposure;
+		context.activeState.agc.again = frameContext.sensor.gain;
+		LOG(IPASoftExposure, Debug) << "Sirius luma " << luma << "/" << target
+					    << " lines " << frameContext.sensor.exposure
+					    << " gain " << frameContext.sensor.gain;
+		return;
+	}
+#endif
 
 	/*
 	 * Calculate Mean Sample Value (MSV) according to formula from:

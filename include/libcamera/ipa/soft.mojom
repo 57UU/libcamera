@@ -10,6 +10,8 @@ import "include/libcamera/ipa/core.mojom";
 
 struct IPAConfigInfo {
 	libcamera.ControlInfoMap sensorControls;
+	/* Timing of the selected sensor mode, in nanoseconds per line. */
+	uint32 lineDurationNs;
 };
 
 interface IPASoftInterface {

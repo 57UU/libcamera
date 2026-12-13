@@ -46,6 +46,19 @@ void Ccm::prepare(IPAContext &context, [[maybe_unused]] const uint32_t frame,
 {
 	const unsigned int ct = context.activeState.awb.temperatureK;
 
+#ifdef HAVE_SIRIUS
+	if (context.profile) {
+		const auto &agc = context.activeState.agc;
+		double line = context.configuration.agc.lineDuration.get<std::nano>();
+		double level = context.profile->index(agc.valid ? line * agc.exposure * agc.again : 1);
+		auto values = context.profile->colorMatrix(level, ct);
+		for (size_t i = 0; i < 9; ++i)
+			frameContext.ccm[i / 3][i % 3] = values[i];
+		context.activeState.combinedMatrix = frameContext.ccm * context.activeState.combinedMatrix;
+		return;
+	}
+#endif
+
 	/* Change CCM only on bigger temperature changes. */
 	if (!currentCcm_ ||
 	    utils::abs_diff(ct, lastCt_) >= kTemperatureThreshold) {

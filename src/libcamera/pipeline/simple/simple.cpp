@@ -25,6 +25,16 @@
 
 #include <libcamera/base/log.h>
 
+#ifdef HAVE_SIRIUS
+#include <unistd.h>
+#include <libcamera/formats.h>
+#include <libcamera/property_ids.h>
+#include <libcamera/base/utils.h>
+#include "libcamera/internal/dma_buf_allocator.h"
+#include "sirius_af.h"
+#include "sirius_still.h"
+#endif
+
 #include <libcamera/camera.h>
 #include <libcamera/color_space.h>
 #include <libcamera/control_ids.h>
@@ -287,6 +297,43 @@ public:
 
 	int init();
 	int setupLinks();
+#ifdef HAVE_SIRIUS
+	bool photoSource_ = false;
+	bool hasStillSupport() const
+	{
+		if (!sirius() || access("/dev/sirius-bps", R_OK | W_OK))
+			return false;
+		const auto &model = sensor_->model();
+		auto name = model == "imx363" ? ::sirius::Profiles[0]
+			    : model == "s5k5e8yx" ? ::sirius::Profiles[2] : ::sirius::Profiles[3];
+		auto file = std::filesystem::path(::sirius::Vendor) /
+			    (std::string("com.qti.tuned.") + name + ".bin");
+		return !access(file.c_str(), R_OK);
+	}
+	bool sirius() const
+	{
+		const auto &model = sensor_->model();
+		return model == "imx363" || model == "s5k2t7sp" || model == "s5k5e8yx";
+	}
+
+	struct Route {
+		std::map<MediaLink *, bool> links;
+		std::map<V4L2Subdevice *, V4L2SubdeviceFormat> sinks;
+		V4L2DeviceFormat video;
+		V4L2SubdeviceFormat sensor;
+		ControlList blank;
+		ControlList controls;
+	};
+	std::optional<Route> route_;
+	std::optional<::sirius::Format> stillInput_;
+	std::unique_ptr<SiriusStill> still_;
+	std::optional<StreamConfiguration> previewInput_;
+	std::unique_ptr<SiriusAf> previewAf_;
+	void focusReady(uint32_t frame, int32_t state, int32_t contrast);
+	void stillDone(FrameBuffer *output);
+	int saveRoute();
+	void restoreRoute();
+#endif
 	int setupFormats(V4L2SubdeviceFormat *format,
 			 V4L2Subdevice::Whence whence,
 			 Transform transform = Transform::Identity);
@@ -386,6 +433,11 @@ public:
 		return pipeConfig_;
 	}
 
+#ifdef HAVE_SIRIUS
+	bool stillRole_ = false;
+	bool still() const { return stillRole_ && size() == 1 && !isRaw(at(0)); }
+	Status validateStill();
+#endif
 	bool needConversion() const { return needConversion_; }
 	const Transform &combinedTransform() const { return combinedTransform_; }
 
@@ -420,6 +472,10 @@ public:
 
 	int start(Camera *camera, const ControlList *controls) override;
 	void stopDevice(Camera *camera) override;
+#ifdef HAVE_SIRIUS
+	bool acquireDevice(Camera *camera) override;
+	void releaseDevice(Camera *camera) override;
+#endif
 
 	bool match(DeviceEnumerator *enumerator) override;
 
@@ -614,7 +670,12 @@ int SimpleCameraData::init()
 	/*
 	 * Instantiate Soft ISP if this is enabled for the given driver and no converter is used.
 	 */
-	if (!converter_ && pipe->swIspEnabled()) {
+	bool enableSoftware = pipe->swIspEnabled();
+#ifdef HAVE_SIRIUS
+	if (photoSource_)
+		enableSoftware = false;
+#endif
+	if (!converter_ && enableSoftware) {
 		swIsp_ = std::make_unique<SoftwareIsp>(pipe, sensor_.get(), &controlInfo_);
 		if (!swIsp_->isValid()) {
 			LOG(SimplePipeline, Warning)
@@ -636,7 +697,12 @@ int SimpleCameraData::init()
 	 * Setup links first as some subdev drivers take active links into
 	 * account to propagate TRY formats. Such is life :-(
 	 */
+#ifdef HAVE_SIRIUS
+	/* CAMSS propagates TRY formats without changing the live route. */
+	ret = sirius() ? 0 : setupLinks();
+#else
 	ret = setupLinks();
+#endif
 	if (ret < 0)
 		return ret;
 
@@ -758,6 +824,99 @@ void SimpleCameraData::tryPipeline(unsigned int code, const Size &size)
 	}
 }
 
+#ifdef HAVE_SIRIUS
+/* All three sensors share CSID0/RDI0. Keep the pre-capture route intact for
+ * other clients which cache their link state between acquisitions. Every
+ * CAMSS subdevice in this pipeline has a single sink on pad 0.
+ */
+int SimpleCameraData::saveRoute()
+{
+	if (route_)
+		return 0;
+
+	Route route;
+	int ret = sensor_->device()->getFormat(0, &route.sensor);
+	if (ret < 0)
+		return ret;
+
+	std::vector<uint32_t> ids{ V4L2_CID_EXPOSURE, V4L2_CID_ANALOGUE_GAIN };
+	if (sensor_->model() == "imx363") {
+		ids.push_back(V4L2_CID_DIGITAL_GAIN);
+		ids.push_back(V4L2_CID_HFLIP);
+		ids.push_back(V4L2_CID_VFLIP);
+	}
+	route.blank = sensor_->getControls({ { V4L2_CID_VBLANK } });
+	route.controls = sensor_->getControls(ids);
+	if (route.blank.empty() || route.controls.size() != ids.size())
+		return -EIO;
+
+	ret = video_->getFormat(&route.video);
+	if (ret < 0)
+		return ret;
+
+	for (const Entity &e : entities_) {
+		if (!e.sink)
+			continue;
+		if (e.source) {
+			auto *sd = pipe()->subdev(e.entity);
+			ret = sd->getFormat(0, &route.sinks[sd]);
+			if (ret < 0)
+				return ret;
+		}
+		for (MediaPad *pad : e.entity->pads()) {
+			for (MediaLink *link : pad->links()) {
+				if (!(link->flags() & MEDIA_LNK_FL_IMMUTABLE))
+					route.links[link] = link->flags() & MEDIA_LNK_FL_ENABLED;
+			}
+		}
+	}
+	route_ = std::move(route);
+	return 0;
+}
+
+void SimpleCameraData::restoreRoute()
+{
+	if (!route_)
+		return;
+
+	/* Changing the mode updates the blanking limits. Restore frame
+	 * duration first so that the saved exposure is legal again.
+	 */
+	if (sensor_->setFormat(&route_->sensor) ||
+	    sensor_->setControls(&route_->blank) ||
+	    sensor_->setControls(&route_->controls))
+		LOG(SimplePipeline, Warning) << "Failed to restore " << sensor_->model();
+	if (video_->setFormat(&route_->video))
+		LOG(SimplePipeline, Warning) << "Failed to restore CAMSS video format";
+	for (auto &[sd, format] : route_->sinks) {
+		if (sd->setFormat(0, &format))
+			LOG(SimplePipeline, Warning) << "Failed to restore " << sd->deviceNode();
+	}
+	/* Disable new inputs before re-enabling the previous one. */
+	for (bool enable : { false, true }) {
+		for (auto [link, active] : route_->links) {
+			if (active == enable && bool(link->flags() & MEDIA_LNK_FL_ENABLED) != active &&
+			    link->setEnabled(active))
+				LOG(SimplePipeline, Warning) << "Failed to restore CAMSS link";
+		}
+	}
+	route_.reset();
+}
+
+bool SimplePipelineHandler::acquireDevice(Camera *camera)
+{
+	/* All Sirius cameras and their photo sources use CSID0/RDI0. Block
+	 * another client before configure() can change the active route.
+	 */
+	return !cameraData(camera)->sirius() || !useCount();
+}
+
+void SimplePipelineHandler::releaseDevice(Camera *camera)
+{
+	cameraData(camera)->restoreRoute();
+}
+#endif
+
 int SimpleCameraData::setupLinks()
 {
 	int ret;
@@ -827,7 +986,15 @@ int SimpleCameraData::setupFormats(V4L2SubdeviceFormat *format,
 	 * Configure the format on the sensor output and propagate it through
 	 * the pipeline.
 	 */
-	ret = sensor_->setFormat(format, transform);
+#ifdef HAVE_SIRIUS
+	if (sirius() && whence == V4L2Subdevice::TryFormat) {
+		const uint32_t nativeCode = format->code;
+		ret = sensor_->tryFormat(format);
+		if (sensor_->model() == "imx363")
+			format->code = nativeCode;
+	} else
+#endif
+		ret = sensor_->setFormat(format, transform);
 	if (ret < 0)
 		return ret;
 
@@ -975,6 +1142,28 @@ void SimpleCameraData::imageBufferReady(FrameBuffer *buffer)
 	tryCompleteRequest(request);
 }
 
+#ifdef HAVE_SIRIUS
+void SimpleCameraData::focusReady(uint32_t frame, int32_t state, int32_t contrast)
+{
+	if (auto *info = frameInfo_.find(frame)) {
+		auto &metadata = info->request->_d()->metadata();
+		metadata.set(controls::AfState, state);
+		metadata.set(controls::FocusFoM, contrast);
+	}
+}
+
+void SimpleCameraData::stillDone(FrameBuffer *output)
+{
+	conversionQueue_.pop();
+	/* Hand off the next job before completing this one. Completion can
+	 * synchronously queue more requests from the pipeline waiting list.
+	 */
+	if (!conversionQueue_.empty())
+		still_->capture(conversionQueue_.front().outputs.begin()->second);
+	conversionOutputDone(output);
+}
+#endif
+
 void SimpleCameraData::clearIncompleteRequests()
 {
 	while (!conversionQueue_.empty()) {
@@ -1026,6 +1215,19 @@ void SimpleCameraData::conversionOutputDone(FrameBuffer *buffer)
 
 void SimpleCameraData::ispStatsReady(uint32_t frame, uint32_t bufferId)
 {
+#ifdef HAVE_SIRIUS
+	/* CAMSS has no frame-start emitter. Read the controls that the sensor
+	 * accepted instead of repeatedly metering against the reset values.
+	 */
+	if (sirius() && !frameStartEmitter_) {
+		const uint32_t ids[] = { V4L2_CID_EXPOSURE, V4L2_CID_ANALOGUE_GAIN };
+		auto ctrls = sensor_->getControls(ids);
+		if (ctrls.size() == 2) {
+			swIsp_->processStats(frame, bufferId, ctrls);
+			return;
+		}
+	}
+#endif
 	swIsp_->processStats(frame, bufferId,
 			     delayedCtrls_->get(frame));
 }
@@ -1036,6 +1238,14 @@ void SimpleCameraData::metadataReady(uint32_t frame, const ControlList &metadata
 	if (!info)
 		return;
 
+#ifdef HAVE_SIRIUS
+	if (previewAf_) {
+		auto exposure = metadata.get(controls::ExposureTime);
+		auto gain = metadata.get(controls::AnalogueGain);
+		if (exposure && gain)
+			previewAf_->exposure(*exposure * *gain);
+	}
+#endif
 	info->request->_d()->metadata().merge(metadata);
 	info->metadataProcessed = true;
 	tryCompleteRequest(info->request);
@@ -1133,6 +1343,79 @@ static Size adjustSize(const Size &requestedSize, const SizeRange &supportedSize
 
 } /* namespace */
 
+#ifdef HAVE_SIRIUS
+static constexpr PixelFormat stillFormats[] = {
+	formats::ABGR8888, formats::ARGB8888, formats::XBGR8888, formats::XRGB8888,
+	formats::BGR888, formats::RGB888, formats::P010,
+};
+
+CameraConfiguration::Status SimpleCameraConfiguration::validateStill()
+{
+	auto &cfg = config_[0];
+	const auto *sensor = data_->sensor_.get();
+	const bool main = sensor->model() == "imx363";
+	const auto raw = main ? formats::SRGGB10_CSI2P : formats::SGRBG10_CSI2P;
+	const auto it = data_->formats_.find(raw);
+	if (it == data_->formats_.end())
+		return Invalid;
+	Status status = Valid;
+	const auto transform = main ? Transform::Rot180 : Transform::Identity;
+	/* The IMX363 has to flip both axes for the hardware Bayer order.
+	 * RGB conversion undoes this flip so preview and photo agree. P010
+	 * is exported in BPS order and reports the corresponding orientation.
+	 */
+	const auto required = cfg.pixelFormat == formats::P010
+				? sensor->mountingOrientation() * transform : sensor->mountingOrientation();
+	if (orientation != required) {
+		orientation = required;
+		status = Adjusted;
+	}
+	combinedTransform_ = transform;
+	needConversion_ = true;
+	if ((data_->photoSource_ && cfg.pixelFormat != formats::ABGR8888) ||
+	    std::find(std::begin(stillFormats), std::end(stillFormats), cfg.pixelFormat) ==
+		    std::end(stillFormats)) {
+		cfg.pixelFormat = formats::ABGR8888;
+		status = Adjusted;
+	}
+
+	/* BPS supports the full sensor rectangle (no software ISP border).
+	 * Select the smallest covering RAW mode, even for resized RGB output.
+	 */
+	const bool p010 = cfg.pixelFormat == formats::P010;
+	auto size = data_->photoSource_ ? sensor->resolution()
+					: cfg.size.boundedTo(sensor->resolution()).expandedTo({ 2, 2 });
+	pipeConfig_ = nullptr;
+	for (auto *entry : it->second) {
+		auto &in = entry->captureSize;
+		if (entry->captureFormat == raw && in.width >= size.width && in.height >= size.height &&
+		    (!pipeConfig_ || in < pipeConfig_->captureSize))
+			pipeConfig_ = entry;
+	}
+	if (!pipeConfig_)
+		return Invalid;
+	if (p010)
+		size = pipeConfig_->captureSize;
+	if (cfg.size != size) {
+		cfg.size = size;
+		status = Adjusted;
+	}
+	const auto color = p010 ? ColorSpace::Sycc : ColorSpace::Srgb;
+	if (cfg.colorSpace && *cfg.colorSpace != color)
+		status = Adjusted;
+	cfg.colorSpace = color;
+	const unsigned int bytes = cfg.pixelFormat == formats::RGB888 ||
+				   cfg.pixelFormat == formats::BGR888 ? 3 : 4;
+	cfg.stride = size.width * (p010 ? 2 : bytes);
+	cfg.frameSize = size.width * size.height * (p010 ? 3 : bytes);
+	if (!cfg.bufferCount || cfg.bufferCount > kNumBuffersMax) {
+		cfg.bufferCount = cfg.bufferCount ? kNumBuffersMax : 2;
+		status = Adjusted;
+	}
+	return status;
+}
+#endif
+
 CameraConfiguration::Status SimpleCameraConfiguration::validate()
 {
 	const CameraSensor *sensor = data_->sensor_.get();
@@ -1141,6 +1424,10 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 	if (config_.empty())
 		return Invalid;
 
+#ifdef HAVE_SIRIUS
+	if (still())
+		return validateStill();
+#endif
 	Orientation requestedOrientation = orientation;
 	combinedTransform_ = sensor->computeTransform(&orientation);
 	if (orientation != requestedOrientation)
@@ -1193,6 +1480,13 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 	const std::vector<const SimpleCameraData::Configuration *> *configs =
 		&data_->formats_.begin()->second;
 
+#ifdef HAVE_SIRIUS
+	if (rawCount && sensor->model() == "imx363") {
+		auto bayer = BayerFormat::fromPixelFormat(requestedRawFormat);
+		bayer.order = sensor->bayerOrder(Transform::Identity);
+		requestedRawFormat = bayer.toPixelFormat();
+	}
+#endif
 	auto rawIter = data_->formats_.find(requestedRawFormat);
 	if (rawIter != data_->formats_.end()) {
 		configs = &rawIter->second;
@@ -1263,15 +1557,27 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 	 */
 	needConversion_ = config_.size() > 1 + rawCount;
 
+	PixelFormat captureFormat = pipeConfig_->captureFormat;
+#ifdef HAVE_SIRIUS
+	/* The IMX363 flips both axes for BPS. Use the resulting order for
+	 * validation and stride negotiation, including repeated validate().
+	 */
+	if (rawCount && sensor->model() == "imx363") {
+		auto bayer = BayerFormat::fromPixelFormat(captureFormat);
+		bayer.order = sensor->bayerOrder(combinedTransform_);
+		captureFormat = bayer.toPixelFormat();
+	}
+#endif
+
 	for (unsigned int i = 0; i < config_.size(); ++i) {
 		StreamConfiguration &cfg = config_[i];
 		const bool raw = isRaw(cfg);
 
 		/* Adjust the pixel format and size. */
 		if (raw) {
-			if (cfg.pixelFormat != pipeConfig_->captureFormat ||
+			if (cfg.pixelFormat != captureFormat ||
 			    cfg.size != pipeConfig_->captureSize) {
-				cfg.pixelFormat = pipeConfig_->captureFormat;
+				cfg.pixelFormat = captureFormat;
 				cfg.size = pipeConfig_->captureSize;
 
 				LOG(SimplePipeline, Debug)
@@ -1352,7 +1658,7 @@ CameraConfiguration::Status SimpleCameraConfiguration::validate()
 		}
 
 		/* \todo Create a libcamera core class to group format and size */
-		if (cfg.pixelFormat != pipeConfig_->captureFormat ||
+		if (cfg.pixelFormat != captureFormat ||
 		    cfg.size != pipeConfig_->captureSize)
 			needConversion_ = true;
 
@@ -1410,8 +1716,42 @@ std::unique_ptr<CameraConfiguration>
 SimplePipelineHandler::generateConfiguration(Camera *camera, Span<const StreamRole> roles)
 {
 	SimpleCameraData *data = cameraData(camera);
-	std::unique_ptr<CameraConfiguration> config =
-		std::make_unique<SimpleCameraConfiguration>(camera, data);
+	auto config = std::make_unique<SimpleCameraConfiguration>(camera, data);
+#ifdef HAVE_SIRIUS
+	if (data->photoSource_ && (roles.size() != 1 || roles[0] == StreamRole::Raw))
+		return nullptr;
+	if (roles.size() == 1 && (roles[0] == StreamRole::StillCapture || data->photoSource_) &&
+	    data->hasStillSupport()) {
+		const auto full = data->sensor_->resolution();
+		std::map<PixelFormat, std::vector<SizeRange>> formatsMap;
+		for (auto fmt : stillFormats) {
+			if (data->photoSource_) {
+				if (fmt == formats::ABGR8888)
+					formatsMap[fmt].emplace_back(full);
+			} else if (fmt == formats::P010) {
+				for (auto &entry : data->configs_) {
+					if (entry.captureFormat == formats::SRGGB10_CSI2P ||
+					    entry.captureFormat == formats::SGRBG10_CSI2P)
+						formatsMap[fmt].emplace_back(entry.captureSize);
+				}
+			} else {
+				formatsMap[fmt].emplace_back(Size(2, 2), full, 1, 1);
+			}
+		}
+		StreamConfiguration cfg{ StreamFormats{ formatsMap } };
+		cfg.pixelFormat = formats::ABGR8888;
+		cfg.size = full;
+		if (data->photoSource_)
+			cfg.bufferCount = kNumInternalBuffers;
+		config->stillRole_ = true;
+		config->addConfiguration(cfg);
+		if (config->validate() == CameraConfiguration::Invalid)
+			return nullptr;
+		return config;
+	}
+	if (data->photoSource_)
+		return nullptr;
+#endif
 
 	if (roles.empty())
 		return config;
@@ -1509,6 +1849,13 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	 * Configure links on the pipeline and propagate formats from the
 	 * sensor to the video node.
 	 */
+#ifdef HAVE_SIRIUS
+	if (data->sirius()) {
+		ret = data->saveRoute();
+		if (ret < 0)
+			return ret;
+	}
+#endif
 	ret = data->setupLinks();
 	if (ret < 0)
 		return ret;
@@ -1565,6 +1912,18 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	std::vector<std::reference_wrapper<const StreamConfiguration>> outputCfgs;
 	data->useConversion_ = config->needConversion();
 
+#ifdef HAVE_SIRIUS
+	data->stillInput_.reset();
+	data->previewInput_.reset();
+	if (config->still()) {
+		::sirius::Format f{ captureFormat.size.width, captureFormat.size.height,
+				    captureFormat.planes[0].bpl };
+		if (!f.valid(1) || videoFormat.toPixelFormat() !=
+		    (f.grbg() ? formats::SGRBG10_CSI2P : formats::SBGGR10_CSI2P))
+			return -EINVAL;
+		data->stillInput_ = f;
+	}
+#endif
 	data->rawStream_ = nullptr;
 	for (unsigned int i = 0; i < config->size(); ++i) {
 		StreamConfiguration &cfg = config->at(i);
@@ -1579,6 +1938,10 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 			data->rawStream_ = &data->streams_[i];
 	}
 
+#ifdef HAVE_SIRIUS
+	if (data->stillInput_)
+		return 0;
+#endif
 	if (outputCfgs.empty())
 		return 0;
 
@@ -1593,6 +1956,14 @@ int SimplePipelineHandler::configure(Camera *camera, CameraConfiguration *c)
 	} else {
 		ipa::soft::IPAConfigInfo configInfo;
 		configInfo.sensorControls = data->sensor_->controls();
+#ifdef HAVE_SIRIUS
+		if (!data->rawStream_ && data->sensor_->model() == "imx363")
+			data->previewInput_ = inputCfg;
+		IPACameraSensorInfo info{};
+		if (!data->sensor_->sensorInfo(&info) && info.pixelRate)
+			configInfo.lineDurationNs = (info.minLineLength * 1000000000ULL +
+						     info.pixelRate / 2) / info.pixelRate;
+#endif
 		return data->swIsp_->configure(inputCfg, outputCfgs, configInfo);
 	}
 }
@@ -1602,6 +1973,18 @@ int SimplePipelineHandler::exportFrameBuffers(Camera *camera, Stream *stream,
 {
 	SimpleCameraData *data = cameraData(camera);
 	unsigned int count = stream->configuration().bufferCount;
+#ifdef HAVE_SIRIUS
+	if (data->stillInput_) {
+		const auto &cfg = stream->configuration();
+		std::vector<unsigned int> sizes{ cfg.frameSize };
+		if (cfg.pixelFormat == formats::P010) {
+			auto pixels = cfg.size.width * cfg.size.height;
+			sizes = { pixels * 2, pixels };
+		}
+		DmaBufAllocator heap(DmaBufAllocator::DmaBufAllocatorFlag::SystemHeap);
+		return heap.exportBuffers(count, sizes, buffers);
+	}
+#endif
 
 	/*
 	 * Export buffers on the converter or capture video node, depending on
@@ -1635,8 +2018,14 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
 		 * When using the converter allocate a fixed number of internal
 		 * buffers.
 		 */
-		ret = video->allocateBuffers(kNumInternalBuffers,
-					     &data->conversionBuffers_);
+		unsigned int count = kNumInternalBuffers;
+#ifdef HAVE_SIRIUS
+		/* Photo holds a triplet being processed and one being
+		 * assembled, leaving two RAW buffers queued in CAMSS. */
+		if (data->stillInput_)
+			count = data->photoSource_ ? 8 : 6;
+#endif
+		ret = video->allocateBuffers(count, &data->conversionBuffers_);
 	} else {
 		/*
 		 * Otherwise, prepare for using buffers from either the raw stream, if
@@ -1650,7 +2039,23 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
 		return ret;
 	}
 
-	video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
+#ifdef HAVE_SIRIUS
+	if (data->stillInput_) {
+		if (data->photoSource_ && data->sensor_->model() == "imx363") {
+			StreamConfiguration raw;
+			raw.size = { data->stillInput_->width, data->stillInput_->height };
+			raw.stride = data->stillInput_->pitch;
+			raw.pixelFormat = formats::SBGGR10_CSI2P;
+			data->previewAf_ = SiriusAf::create(raw);
+		}
+		data->still_ = std::make_unique<SiriusStill>(video, data->sensor_->model(),
+							   *data->stillInput_,
+							   data->streams_[0].configuration(),
+							   data->photoSource_, data->previewAf_.get());
+		data->still_->done.connect(data, &SimpleCameraData::stillDone);
+	} else
+#endif
+		video->bufferReady.connect(data, &SimpleCameraData::imageBufferReady);
 
 	data->delayedCtrls_->reset();
 	if (frameStartEmitter) {
@@ -1670,6 +2075,22 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
 	}
 
 	if (data->useConversion_) {
+#ifdef HAVE_SIRIUS
+		if (data->previewInput_) {
+			data->previewAf_ = SiriusAf::create(*data->previewInput_);
+			if (data->previewAf_) {
+				data->previewAf_->result.connect(data, &SimpleCameraData::focusReady);
+				data->swIsp_->setInputObserver([af = data->previewAf_.get()]
+							      (uint32_t frame, uint64_t timestamp,
+							       std::span<const uint8_t> raw) {
+					af->observe(frame, timestamp, raw);
+				});
+			}
+		}
+		if (data->still_)
+			ret = 0;
+		else
+#endif
 		if (data->converter_)
 			ret = data->converter_->start();
 		else if (data->swIsp_)
@@ -1703,6 +2124,11 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
 							 &DelayedControls::applyControls);
 	}
 
+#ifdef HAVE_SIRIUS
+	if (data->stillInput_)
+		data->still_.reset();
+	else
+#endif
 	if (data->useConversion_) {
 		if (data->converter_)
 			data->converter_->stop();
@@ -1711,6 +2137,15 @@ void SimplePipelineHandler::stopDevice(Camera *camera)
 	}
 
 	video->streamOff();
+#ifdef HAVE_SIRIUS
+	/* The ISP thread has drained its borrowed RAW views. Restore the
+	 * cached focus position with the actuator already powered down. */
+	if (data->previewAf_) {
+		if (data->previewInput_)
+			data->swIsp_->setInputObserver({});
+		data->previewAf_.reset();
+	}
+#endif
 	video->releaseBuffers();
 
 	video->bufferReady.disconnect(data, &SimpleCameraData::imageBufferReady);
@@ -1746,6 +2181,17 @@ int SimplePipelineHandler::queueRequestDevice(Camera *camera, Request *request)
 		}
 	}
 
+#ifdef HAVE_SIRIUS
+	if (data->still_) {
+		if (buffers.size() != 1)
+			return -EINVAL;
+		data->frameInfo_.create(request, false);
+		data->conversionQueue_.push({ request, std::move(buffers) });
+		if (data->conversionQueue_.size() == 1)
+			data->still_->capture(data->conversionQueue_.front().outputs.begin()->second);
+		return 0;
+	}
+#endif
 	data->frameInfo_.create(request, metadataRequired);
 	if (data->useConversion_) {
 		data->conversionQueue_.push({ request, std::move(buffers) });
@@ -1924,7 +2370,24 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 		for (SimpleCameraData::Entity &entity : data->entities_)
 			entities.insert(entity.entity);
 
+#ifdef HAVE_SIRIUS
+		/* PipeWire clients may simply save the last video frame, without
+		 * ever sending a shutter event. Offer an explicit full-resolution
+		 * source instead of guessing the user's intent from preview size.
+		 */
+		const char *sources = utils::secure_getenv("LIBCAMERA_SIRIUS_PHOTO_SOURCES");
+		bool photo = sources && !strcmp(sources, "1") && data->hasStillSupport();
+#endif
 		pipelines.push_back(std::move(data));
+#ifdef HAVE_SIRIUS
+		if (photo) {
+			auto extra = std::make_unique<SimpleCameraData>(this, 1, sensor);
+			if (extra->isValid()) {
+				extra->photoSource_ = true;
+				pipelines.push_back(std::move(extra));
+			}
+		}
+#endif
 	}
 
 	if (entities.empty())
@@ -2000,7 +2463,13 @@ bool SimplePipelineHandler::matchDevice(std::shared_ptr<MediaDevice> media,
 			       std::inserter(streams, streams.end()),
 			       [](Stream &stream) { return &stream; });
 
-		const std::string &id = data->sensor_->id();
+		std::string id = data->sensor_->id();
+#ifdef HAVE_SIRIUS
+		if (data->photoSource_) {
+			id += "/photo";
+			data->properties_.set(properties::Model, data->sensor_->model() + " Photo");
+		}
+#endif
 		std::shared_ptr<Camera> camera =
 			Camera::create(std::move(data), id, streams);
 		registerCamera(std::move(camera));

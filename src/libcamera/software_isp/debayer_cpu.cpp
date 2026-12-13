@@ -994,6 +994,11 @@ void DebayerCpu::process(uint32_t frame, FrameBuffer *input, FrameBuffer *output
 		return;
 	}
 
+#ifdef HAVE_SIRIUS
+	if (inputObserver)
+		inputObserver(frame, metadata.timestamp, { in.planes()[0].data(), in.planes()[0].size() });
+#endif
+
 	stats_->startFrame(frame);
 
 	workPendingMutex_.lock();

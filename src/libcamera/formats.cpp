@@ -353,6 +353,16 @@ const std::map<PixelFormat, PixelFormatInfo> pixelFormatInfo{
 	} },
 
 	/* YUV planar formats. */
+	{ formats::P010, {
+		.name = "P010",
+		.format = formats::P010,
+		.v4l2Formats = { V4L2PixelFormat(V4L2_PIX_FMT_P010) },
+		.bitsPerPixel = 24,
+		.colourEncoding = PixelFormatInfo::ColourEncodingYUV,
+		.packed = false,
+		.pixelsPerGroup = 2,
+		.planes = {{ { 4, 1 }, { 4, 2 }, { 0, 0 } }},
+	} },
 	{ formats::NV12, {
 		.name = "NV12",
 		.format = formats::NV12,
