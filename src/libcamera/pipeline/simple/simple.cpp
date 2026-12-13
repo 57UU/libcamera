@@ -2048,10 +2048,13 @@ int SimplePipelineHandler::start(Camera *camera, [[maybe_unused]] const ControlL
 			raw.pixelFormat = formats::SBGGR10_CSI2P;
 			data->previewAf_ = SiriusAf::create(raw);
 		}
+		std::span<const std::unique_ptr<FrameBuffer>> photoBuffers;
+		if (data->photoSource_)
+			photoBuffers = data->conversionBuffers_;
 		data->still_ = std::make_unique<SiriusStill>(video, data->sensor_->model(),
 							   *data->stillInput_,
 							   data->streams_[0].configuration(),
-							   data->photoSource_, data->previewAf_.get());
+							   photoBuffers, data->previewAf_.get());
 		data->still_->done.connect(data, &SimpleCameraData::stillDone);
 	} else
 #endif

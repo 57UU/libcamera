@@ -3,8 +3,10 @@
 
 #include <condition_variable>
 #include <deque>
+#include <memory>
 #include <mutex>
 #include <optional>
+#include <span>
 #include <thread>
 
 #include <libcamera/base/object.h>
@@ -28,7 +30,7 @@ class SiriusStill : public Object
 public:
 	SiriusStill(V4L2VideoDevice *video, const std::string &model,
 		    sirius::Format input, const StreamConfiguration &output,
-		    bool streaming, SiriusAf *af);
+		    std::span<const std::unique_ptr<FrameBuffer>> photoBuffers, SiriusAf *af);
 	~SiriusStill();
 
 	void bufferReady(FrameBuffer *raw);
@@ -60,6 +62,7 @@ private:
 	void liveFrame(FrameBuffer *raw);
 	void clearHistory();
 	void launchReady();
+	void restartCapture();
 	void failLive();
 	void launch(FrameBuffer *output, std::optional<sirius::Shot> shot,
 		    std::optional<int32_t> afState);

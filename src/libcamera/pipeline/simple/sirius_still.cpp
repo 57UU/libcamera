@@ -189,7 +189,11 @@ private:
 } /* namespace */
 
 struct SiriusStill::Live {
+	static constexpr auto rawDeadline = 1s;
+
 	SiriusAf *af = nullptr;
+	std::span<const std::unique_ptr<FrameBuffer>> buffers;
+	Timer rawTimeout;
 	Timer watchdog;
 	PhotoRenderer renderer;
 	std::optional<Device> sensor;
@@ -204,13 +208,15 @@ struct SiriusStill::Live {
 
 SiriusStill::SiriusStill(V4L2VideoDevice *video, const std::string &model,
 			 Format input, const StreamConfiguration &output,
-			 bool streaming, SiriusAf *af)
+			 std::span<const std::unique_ptr<FrameBuffer>> photoBuffers, SiriusAf *af)
 	: video_(video), model_(model), input_(input), output_(output)
 {
-	if (streaming) {
+	if (!photoBuffers.empty()) {
 		held_.reserve(3);
 		live_ = std::make_unique<Live>();
 		live_->af = af;
+		live_->buffers = photoBuffers;
+		live_->rawTimeout.timeout.connect(this, &SiriusStill::restartCapture);
 		live_->watchdog.timeout.connect(this, &SiriusStill::failLive);
 	}
 	video_->bufferReady.connect(this, &SiriusStill::bufferReady);
@@ -241,8 +247,40 @@ void SiriusStill::clearHistory()
 	live_->ready.reset();
 }
 
+/* CAMSS can stop returning RAW frames even with buffers still queued.
+ * Only restart while waiting for a burst, when the worker owns no buffers.
+ * Keep the request and its original deadline. The one-shot RAW timer stays
+ * disarmed until the next request, even if the restart fails.
+ */
+void SiriusStill::restartCapture()
+{
+	auto &live = *live_;
+	ASSERT(live.pending && !worker_.joinable() && held_.empty());
+	LOG(SimplePipeline, Warning) << "Sirius Photo: no RAW frames for "
+				     << Live::rawDeadline.count() << " s, restarting capture";
+	if (video_->streamOff() < 0)
+		return;
+
+	/* STREAMOFF returned the queued buffers. Drop the partial burst and
+	 * requeue the entire pool once, including any frames in history. */
+	live.history.clear();
+	live.ready.reset();
+	live.afState.reset();
+	live.attempts = 0;
+	live.skip = 3;
+	for (const auto &buffer : live.buffers) {
+		if (video_->queueBuffer(buffer.get()) < 0) {
+			video_->streamOff();
+			return;
+		}
+	}
+	if (video_->streamOn() < 0)
+		video_->streamOff();
+}
+
 void SiriusStill::failLive()
 {
+	live_->rawTimeout.stop();
 	clearHistory();
 	live_->meter.reset();
 	live_->attempts = 0;
@@ -344,6 +382,7 @@ void SiriusStill::launchReady()
 {
 	auto &live = *live_;
 	ASSERT(live.pending && live.ready && live.history.size() == 3 && !worker_.joinable());
+	live.rawTimeout.stop();
 	live.watchdog.stop();
 	live.attempts = 0;
 	held_.assign(live.history.begin(), live.history.end());
@@ -355,6 +394,11 @@ void SiriusStill::launchReady()
 void SiriusStill::bufferReady(FrameBuffer *raw)
 {
 	if (live_) {
+		/* streamOff() synchronously returns every queued RAW buffer. */
+		if (raw->metadata().status == FrameMetadata::FrameCancelled)
+			return;
+		if (live_->rawTimeout.isRunning())
+			live_->rawTimeout.start(Live::rawDeadline);
 		try {
 			liveFrame(raw);
 		} catch (const std::exception &e) {
@@ -420,10 +464,12 @@ void SiriusStill::capture(FrameBuffer *output)
 		plane.bytesused = 0;
 	if (live_) {
 		live_->pending = output;
-		if (live_->ready)
+		if (live_->ready) {
 			launchReady();
-		else
+		} else {
+			live_->rawTimeout.start(Live::rawDeadline);
 			live_->watchdog.start(4s);
+		}
 		return;
 	}
 	launch(output, std::nullopt, std::nullopt);
